@@ -56,6 +56,11 @@ PhysicalTableScan::PhysicalTableScan(vector<LogicalType> types, TableFunction fu
 		row_ids = new vector<row_t>;
 }
 
+PhysicalTableScan::~PhysicalTableScan() {
+	delete cursor;
+	delete row_ids;
+}
+
 class TableScanGlobalSourceState : public GlobalSourceState {
 public:
 	TableScanGlobalSourceState(ClientContext &context, const PhysicalTableScan &op) {
@@ -170,7 +175,7 @@ uint8_t popcnt8[256]{
 
 inline void vbmi2_decoder_cvtepu16(int64_t *base_ptr, uint32_t &base,
 									uint64_t idx, uint32_t bits) {
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512VBMI2__)
 	__m512i indexes = _mm512_maskz_compress_epi16(bits, _mm512_set_epi32(
 		0x001e001d, 0x001c001b, 0x001a0019, 0x00180017,
 		0x00160015, 0x00140013, 0x00120011, 0x0010000f,
@@ -205,13 +210,13 @@ inline void vbmi2_decoder_cvtepu16(int64_t *base_ptr, uint32_t &base,
         }
     }
 
-    base += _popcnt32(bits);
+    base += __builtin_popcount(bits);
 #endif
 }
 
 inline void avx512_q1_compute(int64_t *quantity_ptr, int64_t *price_ptr, int64_t *discount_ptr, int64_t *tax_ptr, \
 						uint16_t base, uint8_t bits, q1_data &sum) {
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
 	if(!bits)
 		return;
 
@@ -256,9 +261,9 @@ inline void avx512_q1_compute(int64_t *quantity_ptr, int64_t *price_ptr, int64_t
             sum.sum_disc_price += disc_price;
             
             int64_t tax = tax_ptr[idx];
-            sum.sum_charge += disc_price * (100 + tax) / 100;
+            sum.sum_charge += disc_price * (100 + tax);
         }
-    }		
+    }
 #endif
 }
 
@@ -300,7 +305,7 @@ inline void flip_bitvector(ibis::bitvector *btv) {
 
 // dst/src must have 31/32 elements at least
 inline void reduce_zero(uint32_t *dst, uint32_t *src) {
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__AVX512BW__)
 	__m512i mask = _mm512_set_epi8(
 		12, 13, 14, 15,8, 9, 10, 11,4, 5, 6, 7, 0, 1, 2, 3,
 		12, 13, 14, 15,8, 9, 10, 11,4, 5, 6, 7, 0, 1, 2, 3,
@@ -838,6 +843,9 @@ void PhysicalTableScan::TPCH_Q1(ExecutionContext &context) const {
 				auto et1 = std::chrono::high_resolution_clock::now();
 				time1 += std::chrono::duration_cast<std::chrono::nanoseconds>(et1 - st1).count();
 			
+			}
+			for (auto &kv : rabit_res_map) {
+				delete kv.second.first;
 			}
 			std::cout << "bitmap time : "<< timeb/1000000 << "ms" << std::endl;
 			std::cout << "ids time : "<< timeids/1000000 << "ms" << std::endl;
@@ -2002,8 +2010,10 @@ void PhysicalTableScan::TPCH_Q12_Orders_GetRowIds(ExecutionContext &context, vec
 	btv_res.adjustSize(0, rabit_orderkey->config->n_rows);
 	btv_res.decompress();
 
-	for(auto orderkey : context.client.q12_orderkey) {
-		btv_res |= *rabit_orderkey->Btvs[orderkey]->btv;
+	for (auto orderkey : context.client.q12_orderkey) {
+		if (orderkey >= 0 && orderkey < rabit_orderkey->num_btvs && rabit_orderkey->Btvs[orderkey]->btv) {
+			btv_res |= *rabit_orderkey->Btvs[orderkey]->btv;
+		}
 	}
 
 	GetRowids(btv_res, row_ids);
@@ -2270,8 +2280,10 @@ void PhysicalTableScan::TPCH_Q18_Lineitem_GetRowIds(ExecutionContext &context, v
 	btv_res.adjustSize(0, rabit_orderkey->config->n_rows);
 	btv_res.decompress();
 
-	for(auto orderkey : context.client.q18_orderkey) {
-		btv_res |= *rabit_orderkey->Btvs[orderkey]->btv;
+	for (auto orderkey : context.client.q18_orderkey) {
+		if (orderkey >= 0 && orderkey < rabit_orderkey->num_btvs && rabit_orderkey->Btvs[orderkey]->btv) {
+			btv_res |= *rabit_orderkey->Btvs[orderkey]->btv;
+		}
 	}
 
 	GetRowids(btv_res, row_ids);
@@ -2284,8 +2296,10 @@ void PhysicalTableScan::TPCH_Q18_Orders_GetRowIds(ExecutionContext &context, vec
 	btv_res.adjustSize(0, rabit_orderkey->config->n_rows);
 	btv_res.decompress();
 
-	for(auto orderkey : context.client.q18_orderkey) {
-		btv_res |= *rabit_orderkey->Btvs[orderkey]->btv;
+	for (auto orderkey : context.client.q18_orderkey) {
+		if (orderkey >= 0 && orderkey < rabit_orderkey->num_btvs && rabit_orderkey->Btvs[orderkey]->btv) {
+			btv_res |= *rabit_orderkey->Btvs[orderkey]->btv;
+		}
 	}
 
 	GetRowids(btv_res, row_ids);
@@ -2319,342 +2333,225 @@ void PhysicalTableScan::TPCH_Q19_Lineitem_GetRowIds(ExecutionContext &context, v
 	GetRowids(btv_res, row_ids);
 }
 
+static bool IsRabitReady(BaseTable *base_bm, idx_t expected_rows, int min_btvs = 1, int min_ge_btvs = 0) {
+	auto *bm = dynamic_cast<rabit::Rabit *>(base_bm);
+	if (!bm || !bm->config || bm->config->n_rows != expected_rows) {
+		return false;
+	}
+	if (min_btvs > 0 &&
+	    (!bm->Btvs || bm->num_btvs < min_btvs || !bm->Btvs[0] || !bm->Btvs[0]->btv || !bm->Btvs[0]->seg_btv)) {
+		return false;
+	}
+	if (min_ge_btvs > 0 &&
+	    (!bm->Btvs_GE || bm->num_btvs_GE < min_ge_btvs || !bm->Btvs_GE[0] || !bm->Btvs_GE[0]->seg_btv)) {
+		return false;
+	}
+	return true;
+}
+
 SourceResultType PhysicalTableScan::GetData(ExecutionContext &context, DataChunk &chunk,
                                             OperatorSourceInput &input) const {
-													
-	if(context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q01 && cursor) {
-		TPCH_Q1(context);
-		delete cursor;
-		cursor = nullptr;
-	}											
-												
 	D_ASSERT(!column_ids.empty());
 	auto &gstate = input.global_state.Cast<TableScanGlobalSourceState>();
 	auto &state = input.local_state.Cast<TableScanLocalSourceState>();
-	
-	if(context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q05 && bind_data.get()->Cast<TableScanBindData>().table.name == "orders"){
-		if(*cursor == 0) {
-			TPCH_Q5_Orders_GetRowIds(context, row_ids);
+	const auto &current_query = context.client.GetCurrentQuery();
+	auto *scan_bind = dynamic_cast<TableScanBindData *>(bind_data.get());
+
+	if (scan_bind && cursor && row_ids) {
+		const auto &table_name = scan_bind->table.name;
+		idx_t table_rows = scan_bind->table.GetStorage().GetTotalRows();
+
+		if (current_query == (const char *)TPCH_QUERIES_q01 && table_name == "lineitem") {
+			bool can_run_q1 = !q1_using_bitmap;
+			if (q1_using_bitmap) {
+				can_run_q1 = IsRabitReady(context.client.bitmap_linestatus, table_rows, 2) &&
+				             IsRabitReady(context.client.bitmap_returnflag, table_rows, 3) &&
+				             (q1_using_idlist || IsRabitReady(context.client.bitmap_shipdate, table_rows, 10472));
+			}
+			if (can_run_q1) {
+				TPCH_Q1(context);
+				*cursor = 0;
+				return SourceResultType::FINISHED;
+			}
 		}
-		if(*cursor < row_ids->size()) {
 
-			vector<storage_t> storage_column_ids;
+		if (current_query == (const char *)TPCH_QUERIES_q05 && table_name == "orders" &&
+		    IsRabitReady(context.client.bitmap_orderdate, table_rows, 1, 3)) {
+			if (*cursor == 0) {
+				TPCH_Q5_Orders_GetRowIds(context, row_ids);
+			}
+			if (*cursor < row_ids->size()) {
+				vector<storage_t> storage_column_ids {uint64_t(1), uint64_t(0)};
+				ColumnFetchState column_fetch_state;
+				auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+				Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+				idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+				scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
+				                                    column_fetch_state);
+				*cursor += fetch_count;
+				return SourceResultType::HAVE_MORE_OUTPUT;
+			}
+			row_ids->clear();
+			*cursor = 0;
+			return SourceResultType::FINISHED;
+		}
 
-			storage_column_ids.push_back(uint64_t(1));	// For o_custkey
-			storage_column_ids.push_back(uint64_t(0));	// For o_orderkey
+		if (current_query == (const char *)TPCH_QUERIES_q06 && table_name == "lineitem" &&
+		    IsRabitReady(context.client.bitmap_shipdate, table_rows, 1, 25) &&
+		    IsRabitReady(context.client.bitmap_discount, table_rows, 8) &&
+		    IsRabitReady(context.client.bitmap_quantity, table_rows, 24)) {
+			if (*cursor == 0) {
+				TPCH_Q6_Lineitem_GetRowIds(context, row_ids);
+			}
+			if (*cursor < row_ids->size()) {
+				vector<storage_t> storage_column_ids {uint64_t(6), uint64_t(5)};
+				ColumnFetchState column_fetch_state;
+				auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+				Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+				idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+				scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
+				                                    column_fetch_state);
+				*cursor += fetch_count;
+				return SourceResultType::HAVE_MORE_OUTPUT;
+			}
+			row_ids->clear();
+			*cursor = 0;
+			return SourceResultType::FINISHED;
+		}
 
-			TableScanState local_storage_state;
-			local_storage_state.Initialize(storage_column_ids, table_filters.get());
-			ColumnFetchState column_fetch_state;
+		if (current_query == (const char *)TPCH_QUERIES_q12 && table_name == "orders" &&
+		    IsRabitReady(context.client.bitmap_o_orderkey, table_rows, 1)) {
+			if (*cursor == 0) {
+				TPCH_Q12_Orders_GetRowIds(context, row_ids);
+				lock_guard<mutex> guard(context.client.rabit_orderkey_lock);
+				context.client.q12_orderkey.clear();
+			}
+			if (*cursor < row_ids->size()) {
+				vector<storage_t> storage_column_ids {uint64_t(0), uint64_t(5)};
+				ColumnFetchState column_fetch_state;
+				auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+				Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+				idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+				scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
+				                                    column_fetch_state);
+				*cursor += fetch_count;
+				return SourceResultType::HAVE_MORE_OUTPUT;
+			}
+			row_ids->clear();
+			*cursor = 0;
+			return SourceResultType::FINISHED;
+		}
 
-			auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-			auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
+		if (current_query == (const char *)TPCH_QUERIES_q14 && table_name == "lineitem" &&
+		    IsRabitReady(context.client.bitmap_shipdate, table_rows, 9405)) {
+			if (*cursor == 0) {
+				TPCH_Q14_Lineitem_GetRowIds(context, row_ids);
+			}
+			if (*cursor < row_ids->size()) {
+				vector<storage_t> storage_column_ids {uint64_t(1), uint64_t(5), uint64_t(6)};
+				ColumnFetchState column_fetch_state;
+				auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+				Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+				idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+				scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
+				                                    column_fetch_state);
+				*cursor += fetch_count;
+				return SourceResultType::HAVE_MORE_OUTPUT;
+			}
+			row_ids->clear();
+			*cursor = 0;
+			return SourceResultType::FINISHED;
+		}
 
-			data_ptr_t row_ids_data = nullptr;
-			row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-			Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-			idx_t fetch_count = 2048;
-			if(*cursor + fetch_count > row_ids->size()) {
-				fetch_count = row_ids->size() - *cursor;
+		if (current_query == (const char *)TPCH_QUERIES_q15 && table_name == "lineitem" &&
+		    IsRabitReady(context.client.bitmap_shipdate, table_rows, 9588)) {
+			if (*cursor == 0) {
+				TPCH_Q15_Lineitem_GetRowIds(context, row_ids);
+			}
+			if (*cursor < row_ids->size()) {
+				vector<storage_t> storage_column_ids {uint64_t(2), uint64_t(5), uint64_t(6)};
+				ColumnFetchState column_fetch_state;
+				auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+				Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+				idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+				scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
+				                                    column_fetch_state);
+				*cursor += fetch_count;
+				return SourceResultType::HAVE_MORE_OUTPUT;
+			}
+			row_ids->clear();
+			*cursor = 0;
+			return SourceResultType::FINISHED;
+		}
+
+		if (current_query == (const char *)TPCH_QUERIES_q18 && !context.client.q18_orderkey.empty()) {
+			if (table_name == "lineitem" && IsRabitReady(context.client.bitmap_orderkey, table_rows, 1) &&
+			    context.client.bitmap_o_orderkey != nullptr) {
+				if (*cursor == 0) {
+					TPCH_Q18_Lineitem_GetRowIds(context, row_ids);
+				}
+				if (*cursor < row_ids->size()) {
+					vector<storage_t> storage_column_ids {uint64_t(0), uint64_t(4)};
+					ColumnFetchState column_fetch_state;
+					auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+					Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+					idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+					scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec,
+					                                    fetch_count, column_fetch_state);
+					*cursor += fetch_count;
+					return SourceResultType::HAVE_MORE_OUTPUT;
+				}
+				row_ids->clear();
+				*cursor = 0;
+				lock_guard<mutex> guard(context.client.rabit_orderkey_lock);
+				context.client.q18_orderkey.clear();
+				return SourceResultType::FINISHED;
 			}
 
-			table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-													column_fetch_state);
-			*cursor += fetch_count;
-			return SourceResultType::HAVE_MORE_OUTPUT;
+			if (table_name == "orders" && IsRabitReady(context.client.bitmap_o_orderkey, table_rows, 1) &&
+			    context.client.bitmap_orderkey != nullptr) {
+				if (*cursor == 0) {
+					TPCH_Q18_Orders_GetRowIds(context, row_ids);
+				}
+				if (*cursor < row_ids->size()) {
+					vector<storage_t> storage_column_ids {uint64_t(0), uint64_t(1), uint64_t(4), uint64_t(3)};
+					ColumnFetchState column_fetch_state;
+					auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+					Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+					idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+					scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec,
+					                                    fetch_count, column_fetch_state);
+					*cursor += fetch_count;
+					return SourceResultType::HAVE_MORE_OUTPUT;
+				}
+				row_ids->clear();
+				*cursor = 0;
+				return SourceResultType::FINISHED;
+			}
 		}
-		else {
+
+		if (current_query == (const char *)TPCH_QUERIES_q19 && table_name == "lineitem" &&
+		    IsRabitReady(context.client.bitmap_shipmode, table_rows, 7) &&
+		    IsRabitReady(context.client.bitmap_shipinstruct, table_rows, 4)) {
+			if (*cursor == 0) {
+				TPCH_Q19_Lineitem_GetRowIds(context, row_ids);
+			}
+			if (*cursor < row_ids->size()) {
+				vector<storage_t> storage_column_ids {uint64_t(1), uint64_t(4), uint64_t(14), uint64_t(5), uint64_t(6)};
+				ColumnFetchState column_fetch_state;
+				auto &transaction = DuckTransaction::Get(context.client, scan_bind->table.catalog);
+				Vector row_ids_vec(LogicalType::ROW_TYPE, (data_ptr_t)&((*row_ids)[*cursor]));
+				idx_t fetch_count = MinValue<idx_t>(2048, row_ids->size() - *cursor);
+				scan_bind->table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
+				                                    column_fetch_state);
+				*cursor += fetch_count;
+				return SourceResultType::HAVE_MORE_OUTPUT;
+			}
 			row_ids->clear();
 			*cursor = 0;
 			return SourceResultType::FINISHED;
 		}
 	}
-
-	if(context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q06) {
-		if(*cursor == 0) {
-			TPCH_Q6_Lineitem_GetRowIds(context, row_ids);
-		}
-		
-		if(*cursor < row_ids->size()) {
-
-			vector<storage_t> storage_column_ids;
-
-			storage_column_ids.push_back(uint64_t(6));	// For l_discount
-			storage_column_ids.push_back(uint64_t(5));	// For l_extendedprice
-
-			TableScanState local_storage_state;
-			local_storage_state.Initialize(storage_column_ids, table_filters.get());
-			ColumnFetchState column_fetch_state;
-
-			auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-			auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
-
-			data_ptr_t row_ids_data = nullptr;
-			row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-			Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-			idx_t fetch_count = 2048;
-			if(*cursor + fetch_count > row_ids->size()) {
-				fetch_count = row_ids->size() - *cursor;
-			}
-
-			table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-													column_fetch_state);
-			*cursor += fetch_count;
-			return SourceResultType::HAVE_MORE_OUTPUT;
-		}
-		else {
-			row_ids->clear();
-			*cursor = 0;
-			return SourceResultType::FINISHED;
-		}
-	}
-
-	if( context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q12 && bind_data.get()->Cast<TableScanBindData>().table.name == "orders") {
-		if(*cursor == 0) {
-			TPCH_Q12_Orders_GetRowIds(context, row_ids);
-			context.client.q12_orderkey.clear();
-		}
-		
-		if(*cursor < row_ids->size()) {
-
-			vector<storage_t> storage_column_ids;
-
-			storage_column_ids.push_back(uint64_t(0));	// For o_orderkey
-			storage_column_ids.push_back(uint64_t(5));	// For o_orderpriority
-
-			TableScanState local_storage_state;
-			local_storage_state.Initialize(storage_column_ids, table_filters.get());
-			ColumnFetchState column_fetch_state;
-
-			auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-			auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
-
-			data_ptr_t row_ids_data = nullptr;
-			row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-			Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-			idx_t fetch_count = 2048;
-			if(*cursor + fetch_count > row_ids->size()) {
-				fetch_count = row_ids->size() - *cursor;
-			}
-
-			table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-													column_fetch_state);
-			*cursor += fetch_count;
-			return SourceResultType::HAVE_MORE_OUTPUT;
-		}
-		else {
-			delete row_ids;
-			delete cursor;
-			return SourceResultType::FINISHED;
-		}
-	}
-
-	if( context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q14 && bind_data.get()->Cast<TableScanBindData>().table.name == "lineitem") {
-		if(*cursor == 0) {
-			TPCH_Q14_Lineitem_GetRowIds(context, row_ids);
-		}
-		
-		if(*cursor < row_ids->size()) {
-
-			vector<storage_t> storage_column_ids;
-
-			storage_column_ids.push_back(uint64_t(1));	// For l_partkey
-			storage_column_ids.push_back(uint64_t(5));	// For l_extendedprice
-			storage_column_ids.push_back(uint64_t(6));	// For l_discount
-
-			TableScanState local_storage_state;
-			local_storage_state.Initialize(storage_column_ids, table_filters.get());
-			ColumnFetchState column_fetch_state;
-
-			auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-			auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
-
-			data_ptr_t row_ids_data = nullptr;
-			row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-			Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-			idx_t fetch_count = 2048;
-			if(*cursor + fetch_count > row_ids->size()) {
-				fetch_count = row_ids->size() - *cursor;
-			}
-
-			table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-													column_fetch_state);
-			*cursor += fetch_count;
-			return SourceResultType::HAVE_MORE_OUTPUT;
-		}
-		else {
-			delete row_ids;
-			delete cursor;
-			return SourceResultType::FINISHED;
-		}
-	}
-
-	if( context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q15 && bind_data.get()->Cast<TableScanBindData>().table.name == "lineitem") {
-		if(*cursor == 0) {
-			TPCH_Q15_Lineitem_GetRowIds(context, row_ids);
-		}
-		
-		if(*cursor < row_ids->size()) {
-
-			vector<storage_t> storage_column_ids;
-
-			storage_column_ids.push_back(uint64_t(2));	// For l_suppkey
-			storage_column_ids.push_back(uint64_t(5));	// For l_extendedprice
-			storage_column_ids.push_back(uint64_t(6));	// For l_discount
-
-			TableScanState local_storage_state;
-			local_storage_state.Initialize(storage_column_ids, table_filters.get());
-			ColumnFetchState column_fetch_state;
-
-			auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-			auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
-
-			data_ptr_t row_ids_data = nullptr;
-			row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-			Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-			idx_t fetch_count = 2048;
-			if(*cursor + fetch_count > row_ids->size()) {
-				fetch_count = row_ids->size() - *cursor;
-			}
-
-			table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-													column_fetch_state);
-			*cursor += fetch_count;
-			return SourceResultType::HAVE_MORE_OUTPUT;
-		}
-		else {
-			delete row_ids;
-			delete cursor;
-			return SourceResultType::FINISHED;
-		}
-	}
-
-	if( context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q18 && context.client.q18_orderkey.size() != 0) {
-		if( bind_data.get()->Cast<TableScanBindData>().table.name == "lineitem" ) {
-			if(*cursor == 0) {
-				TPCH_Q18_Lineitem_GetRowIds(context, row_ids);
-			}
-			
-			if(*cursor < row_ids->size()) {
-
-				vector<storage_t> storage_column_ids;
-
-				storage_column_ids.push_back(uint64_t(0));	// For l_orderkey
-				storage_column_ids.push_back(uint64_t(4));	// For l_quantity
-
-				TableScanState local_storage_state;
-				local_storage_state.Initialize(storage_column_ids, table_filters.get());
-				ColumnFetchState column_fetch_state;
-
-				auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-				auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
-
-				data_ptr_t row_ids_data = nullptr;
-				row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-				Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-				idx_t fetch_count = 2048;
-				if(*cursor + fetch_count > row_ids->size()) {
-					fetch_count = row_ids->size() - *cursor;
-				}
-
-				table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-														column_fetch_state);
-				*cursor += fetch_count;
-				return SourceResultType::HAVE_MORE_OUTPUT;
-			}
-			else {
-				delete row_ids;
-				delete cursor;
-				context.client.q18_orderkey.resize(0);
-				return SourceResultType::FINISHED;
-			}
-		}
-
-		if( bind_data.get()->Cast<TableScanBindData>().table.name == "orders" ) {
-			if(*cursor == 0) {
-				TPCH_Q18_Orders_GetRowIds(context, row_ids);
-			}
-			
-			if(*cursor < row_ids->size()) {
-
-				vector<storage_t> storage_column_ids;
-
-				storage_column_ids.push_back(uint64_t(0));	// For o_orderkey
-				storage_column_ids.push_back(uint64_t(1));	// For o_custkey
-				storage_column_ids.push_back(uint64_t(4));	// For o_orderdate
-				storage_column_ids.push_back(uint64_t(3));	// For o_totalprice
-
-
-				TableScanState local_storage_state;
-				local_storage_state.Initialize(storage_column_ids, table_filters.get());
-				ColumnFetchState column_fetch_state;
-
-				auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-				auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
-
-				data_ptr_t row_ids_data = nullptr;
-				row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-				Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-				idx_t fetch_count = 2048;
-				if(*cursor + fetch_count > row_ids->size()) {
-					fetch_count = row_ids->size() - *cursor;
-				}
-
-				table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-														column_fetch_state);
-				*cursor += fetch_count;
-				return SourceResultType::HAVE_MORE_OUTPUT;
-			}
-			else {
-				delete row_ids;
-				delete cursor;
-				return SourceResultType::FINISHED;
-			}
-		}
-	}
-
-	if( context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q19 && bind_data.get()->Cast<TableScanBindData>().table.name == "lineitem") {
-		if(*cursor == 0) {
-			TPCH_Q19_Lineitem_GetRowIds(context, row_ids);
-		}
-		
-		if(*cursor < row_ids->size()) {
-
-			vector<storage_t> storage_column_ids;
-
-			storage_column_ids.push_back(uint64_t(1));	// For l_partkey
-			storage_column_ids.push_back(uint64_t(4));	// For l_quantity
-			storage_column_ids.push_back(uint64_t(14));	// For l_shipmode
-			storage_column_ids.push_back(uint64_t(5));	// For l_extendedprice
-			storage_column_ids.push_back(uint64_t(6));	// For l_discount
-
-			TableScanState local_storage_state;
-			local_storage_state.Initialize(storage_column_ids, table_filters.get());
-			ColumnFetchState column_fetch_state;
-
-			auto &table_bind_data = bind_data.get()->Cast<TableScanBindData>();
-			auto &transaction = DuckTransaction::Get(context.client, table_bind_data.table.catalog);
-
-			data_ptr_t row_ids_data = nullptr;
-			row_ids_data = (data_ptr_t)&((*row_ids)[*cursor]);
-			Vector row_ids_vec(LogicalType::ROW_TYPE, row_ids_data);
-			idx_t fetch_count = 2048;
-			if(*cursor + fetch_count > row_ids->size()) {
-				fetch_count = row_ids->size() - *cursor;
-			}
-
-			table_bind_data.table.GetStorage().Fetch(transaction, chunk, storage_column_ids, row_ids_vec, fetch_count,
-													column_fetch_state);
-			*cursor += fetch_count;
-			return SourceResultType::HAVE_MORE_OUTPUT;
-		}
-		else {
-			delete row_ids;
-			delete cursor;
-			return SourceResultType::FINISHED;
-		}
-	}
-
 
 	TableFunctionInput data(bind_data.get(), state.local_state.get(), gstate.global_state.get());
 	function.function(context.client, data, chunk);

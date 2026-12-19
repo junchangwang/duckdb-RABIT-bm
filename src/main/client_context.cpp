@@ -1,3 +1,4 @@
+#include <filesystem>
 #include "duckdb/main/client_context.hpp"
 
 #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
@@ -186,7 +187,7 @@ Table_config *ClientContext::Make_Config(std::string name, int cardinality, bool
 	config->rows_per_seg = 1000000;
 	config->enable_parallel_cnt = false;
 
-	config->is_lazyload = is_lazyload;
+	(void)is_lazyload;
 
 	config->GE_group_len = group_length;
 	if(config->encoding == GE) {
@@ -200,54 +201,98 @@ Table_config *ClientContext::Make_Config(std::string name, int cardinality, bool
 }
 
 int ClientContext::Read_BM(Table_config *config, BaseTable **basetable, uint64_t fixed_rows) {
-
-	if (!config->INDEX_PATH.empty()) {
-		// Check whether the index has been built before.
-		std::fstream done;
-		uint64_t n_rows = 0;
-		std::string path = "bm_";
-		path.append(to_string((int)(1500000 * sf)));
-		path.append("_");
-		std::string prepath = path;
-		path.append("done");
-		std::cout << path << std::endl;
-		done.open(path, std::ios::in);
-		if (done.is_open()) {
-			done >> n_rows;
-			done.close();
-		} else {
-			std::cout << ".bm is not ready" << std::endl;
-			return -1;
-		}
-
-		if(fixed_rows)
-			n_rows = fixed_rows;
-
-		config->n_rows = n_rows;
-		auto rabitbitmap = new rabit::Rabit(config);
-		*basetable = rabitbitmap;
-		/*
-		if(config->segmented_btv) {
-			uint64_t n_seg = rabitbitmap->Btvs[0]->seg_btv->seg_table.size();
-			for(int i = 0; i < rabitbitmap->config->g_cardinality; i++) {
-				for(int j = 0; j < n_seg; j++) {
-					auto &seg = rabitbitmap->Btvs[i]->seg_btv->seg_table.find(j)->second;
-					seg->btv->decompress();
-				}
-			}
-		}
-		if(decompress) {
-			for(int i = 0; i < rabitbitmap->config->g_cardinality; i++) {
-				rabitbitmap->Btvs[i]->btv->decompress();
-			}
-		}
-		*/
-
-		std::cout << config->INDEX_PATH << " : read bm successfully" << std::endl;
-		return 0;
+	if (!basetable) {
+		return -1;
 	}
-	std::cout << "no index path" << std::endl;
-	return -1;
+	*basetable = nullptr;
+	if (!config || config->INDEX_PATH.empty()) {
+		std::cerr << "no index path" << std::endl;
+		return -1;
+	}
+
+	auto has_bm_files = [](const std::string &dir) {
+		std::error_code ec;
+		if (!std::filesystem::is_directory(dir, ec)) {
+			return false;
+		}
+		for (const auto &entry : std::filesystem::directory_iterator(dir, ec)) {
+			if (entry.path().extension() == ".bm") {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	if (!has_bm_files(config->INDEX_PATH)) {
+		std::cerr << config->INDEX_PATH << " : .bm is not ready" << std::endl;
+		return -1;
+	}
+	if (config->encoding == GE && !has_bm_files(config->GROUP_PATH)) {
+		std::cerr << config->GROUP_PATH << " : GE .bm is not ready" << std::endl;
+		return -1;
+	}
+
+	uint64_t n_rows = 0;
+	std::string done_path = "bm_" + to_string((int)(1500000 * sf)) + "_done";
+	std::fstream done(done_path, std::ios::in);
+	if (done.is_open()) {
+		done >> n_rows;
+		done.close();
+	}
+	if (fixed_rows) {
+		n_rows = fixed_rows;
+	}
+	if (n_rows == 0) {
+		std::cerr << config->INDEX_PATH << " : invalid row count" << std::endl;
+		return -1;
+	}
+
+	config->n_rows = n_rows;
+	config->db_control = false;
+	auto rabitbitmap = new rabit::Rabit(config);
+
+	auto reload_compressed_btvs = [&](rabit::Bitvector **arr, int count, const std::string &dir, int step) {
+		int n_th = std::min<int>(count, std::max<int>(1, config->nThreads_for_getval));
+		if (n_th <= 0) {
+			return;
+		}
+		std::vector<std::thread> workers;
+		workers.reserve(n_th);
+		for (int t = 0; t < n_th; t++) {
+			int bg = (count * t) / n_th;
+			int ed = (count * (t + 1)) / n_th;
+			workers.emplace_back([&, bg, ed]() {
+				for (int i = bg; i < ed; i++) {
+					auto *btv_t = new ibis::bitvector();
+					std::string fn = dir + "/" + to_string(i * step) + ".bm";
+					std::error_code ec;
+					if (std::filesystem::is_regular_file(fn, ec)) {
+						btv_t->read(fn.c_str());
+					}
+					btv_t->adjustSize(0, n_rows);
+					btv_t->compress();
+					if (config->enable_fence_pointer) {
+						btv_t->index.clear();
+						btv_t->buildIndex();
+					}
+					arr[i]->btv = btv_t;
+				}
+			});
+		}
+		for (auto &w : workers) {
+			w.join();
+		}
+	};
+
+	reload_compressed_btvs(rabitbitmap->Btvs, rabitbitmap->num_btvs, config->INDEX_PATH, 1);
+	if (config->encoding == GE && rabitbitmap->num_btvs_GE > 0) {
+		reload_compressed_btvs(rabitbitmap->Btvs_GE, rabitbitmap->num_btvs_GE, config->GROUP_PATH, config->GE_group_len);
+	}
+
+	*basetable = rabitbitmap;
+
+	std::cerr << config->INDEX_PATH << " : read bm successfully" << std::endl;
+	return 0;
 }
 
 
@@ -264,6 +309,9 @@ ClientContext::ClientContext(shared_ptr<DatabaseInstance> database)
 	// Table_config *config_shipdate = Make_Config(s, 10562, false, Index_encoding::GE, 364);
 	Table_config *config_shipdate = Make_Config(s, 10562);
 	int state = Read_BM(config_shipdate, &bitmap_shipdate, 59986052);
+	if (state != 0) {
+		delete config_shipdate;
+	}
 
 	// s = "discount";
 	// Table_config *config_discount = Make_Config(s, 11);
@@ -278,11 +326,17 @@ ClientContext::ClientContext(shared_ptr<DatabaseInstance> database)
 	s = "linestatus";
 	Table_config *config_linestatus = Make_Config(s, 2);
 	state = Read_BM(config_linestatus, &bitmap_linestatus, 59986052);
+	if (state != 0) {
+		delete config_linestatus;
+	}
 
 	// 'N'->0  'R'->1 'A'->2
 	s = "returnflag";
 	Table_config *config_returnflag = Make_Config(s, 3);
 	state = Read_BM(config_returnflag, &bitmap_returnflag, 59986052);
+	if (state != 0) {
+		delete config_returnflag;
+	}
 
 	// s = "orderdate";
     // Table_config *config_orderdate = Make_Config(s, 10440, false, Index_encoding::GE, 364);
@@ -378,6 +432,11 @@ void ClientContext::BeginQueryInternal(ClientContextLock &lock, const string &qu
 	transaction.SetActiveQuery(db->GetDatabaseManager().GetNewQueryNumber());
 	LogQueryInternal(lock, query);
 	active_query->query = query;
+	{
+		lock_guard<mutex> guard(rabit_orderkey_lock);
+		q12_orderkey.clear();
+		q18_orderkey.clear();
+	}
 
 	query_progress.Initialize();
 	// Notify any registered state of query begin

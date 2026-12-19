@@ -30,12 +30,20 @@ OperatorResultType PhysicalProjection::Execute(ExecutionContext &context, DataCh
                                                GlobalOperatorState &gstate, OperatorState &state_p) const {
 	auto &state = state_p.Cast<ProjectionState>();
 
-	// which is orderkey's projection within tpch-q18
-	if(state.executor.expressions.size() == 1 && input.data[0].GetType() == LogicalType::BIGINT && context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q18) {
-		context.client.q18_orderkey.resize(input.size());
-		auto orderkey_data = FlatVector::GetData<int64_t>(input.data[0]);
-		for(auto i = 0; i < input.size(); i++) {
-			context.client.q18_orderkey[i] = orderkey_data[i];
+	// Collect qualifying orderkeys for TPC-H Q18 when RABIT orderkey bitmaps are loaded
+	if (context.client.bitmap_orderkey != nullptr && context.client.bitmap_o_orderkey != nullptr && input.size() > 0 &&
+	    state.executor.expressions.size() == 1 && input.ColumnCount() > 0 &&
+	    input.data[0].GetType() == LogicalType::BIGINT &&
+	    context.client.GetCurrentQuery() == (const char *)TPCH_QUERIES_q18) {
+		UnifiedVectorFormat vdata;
+		input.data[0].ToUnifiedFormat(input.size(), vdata);
+		auto orderkey_data = UnifiedVectorFormat::GetData<int64_t>(vdata);
+		lock_guard<mutex> guard(context.client.rabit_orderkey_lock);
+		for (idx_t i = 0; i < input.size(); i++) {
+			auto idx = vdata.sel->get_index(i);
+			if (vdata.validity.RowIsValid(idx)) {
+				context.client.q18_orderkey.push_back(orderkey_data[idx]);
+			}
 		}
 	}
 	state.executor.Execute(input, chunk);

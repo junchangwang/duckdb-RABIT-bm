@@ -27,6 +27,7 @@ public:
 	                  vector<LogicalType> returned_types, vector<column_t> column_ids, vector<idx_t> projection_ids,
 	                  vector<string> names, unique_ptr<TableFilterSet> table_filters, idx_t estimated_cardinality,
 	                  ExtraOperatorInfo extra_info);
+	~PhysicalTableScan() override;
 
 	//! The table function
 	TableFunction function;

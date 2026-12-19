@@ -51,10 +51,19 @@ OperatorResultType PhysicalFilter::ExecuteInternal(ExecutionContext &context, Da
 		chunk.Slice(input, state.sel, result_count);
 	}
 
-	// which is orderkey's filter within tpch-q12
-	if(context.client.GetCurrentQuery() == (char*)TPCH_QUERIES_q12) {
-		for(auto i = 0; i < chunk.size(); i++) {
-			context.client.q12_orderkey.push_back(chunk.data[0].GetValue(i).GetValueUnsafe<int64_t>());
+	// Collect matching orderkeys for TPC-H Q12 when RABIT o_orderkey bitmap is loaded
+	if (context.client.bitmap_o_orderkey != nullptr && chunk.size() > 0 && chunk.ColumnCount() > 0 &&
+	    chunk.data[0].GetType() == LogicalType::BIGINT &&
+	    context.client.GetCurrentQuery() == (const char *)TPCH_QUERIES_q12) {
+		UnifiedVectorFormat vdata;
+		chunk.data[0].ToUnifiedFormat(chunk.size(), vdata);
+		auto orderkey_data = UnifiedVectorFormat::GetData<int64_t>(vdata);
+		lock_guard<mutex> guard(context.client.rabit_orderkey_lock);
+		for (idx_t i = 0; i < chunk.size(); i++) {
+			auto idx = vdata.sel->get_index(i);
+			if (vdata.validity.RowIsValid(idx)) {
+				context.client.q12_orderkey.push_back(orderkey_data[idx]);
+			}
 		}
 	}
 	return OperatorResultType::NEED_MORE_INPUT;

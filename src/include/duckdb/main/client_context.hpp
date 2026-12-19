@@ -90,19 +90,20 @@ public:
 
 	static int first;
 	static int sf;
-	BaseTable *bitmap_shipdate;
-	BaseTable *bitmap_discount;
-	BaseTable *bitmap_quantity;
-	BaseTable *bitmap_orderkey;
-	BaseTable *bitmap_orderdate;
-	BaseTable *bitmap_linestatus;
-	BaseTable *bitmap_returnflag;
-	BaseTable *bitmap_suppkey;
-	BaseTable *bitmap_partkey;
-	BaseTable *bitmap_shipmode;
-	BaseTable *bitmap_shipinstruct;
-	BaseTable *bitmap_o_orderkey;
-	BaseTable *bitmap_receiptdate;
+	BaseTable *bitmap_shipdate = nullptr;
+	BaseTable *bitmap_discount = nullptr;
+	BaseTable *bitmap_quantity = nullptr;
+	BaseTable *bitmap_orderkey = nullptr;
+	BaseTable *bitmap_orderdate = nullptr;
+	BaseTable *bitmap_linestatus = nullptr;
+	BaseTable *bitmap_returnflag = nullptr;
+	BaseTable *bitmap_suppkey = nullptr;
+	BaseTable *bitmap_partkey = nullptr;
+	BaseTable *bitmap_shipmode = nullptr;
+	BaseTable *bitmap_shipinstruct = nullptr;
+	BaseTable *bitmap_o_orderkey = nullptr;
+	BaseTable *bitmap_receiptdate = nullptr;
+	mutex rabit_orderkey_lock;
 	vector<int64_t> q12_orderkey;
 	vector<int64_t> q18_orderkey;
 
