@@ -1,12 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
 dic="Bitmap-dataset"
 
-if [ -e ./Bitmap-dataset ]; then
-	echo "Bitmap-dataset already exists"
+if [ -d "./${dic}/TPCH-10SF" ]; then
+	echo "${dic} already exists"
 else
-	;
-    # Please download the datasets manually from the following URL:
-    # https://anonymous.4open.science/r/Bitmap-dataset/
+	echo "Error: ./${dic}/TPCH-10SF not found." >&2
+	echo "Please download Bitmap-dataset (https://github.com/junchangwang/Bitmap-dataset) into ./${dic} first." >&2
+	exit 1
 fi
+
 bitmaps=(
 	"discount"
 	"linestatus"
@@ -21,17 +25,18 @@ bitmaps=(
 	"shipmode"
 	"suppkey"
 )
-for file in ${bitmaps[@]}
-do
-	if [ -e ./bm_15000000_$file ]; then
-		echo "bitmap $file already exists"
+
+for file in "${bitmaps[@]}"; do
+	if [ -e "./bm_15000000_${file}" ]; then
+		echo "bitmap ${file} already exists"
+	elif [ -f "./${dic}/TPCH-10SF/10sf_${file}_bitmap.tar.gz" ]; then
+		tar -xf "./${dic}/TPCH-10SF/10sf_${file}_bitmap.tar.gz"
+		echo "uncompress bitmap ${file} successfully"
+	elif compgen -G "./${dic}/TPCH-10SF/10sf_${file}_bitmap/10sf_${file}_bitmap.tar.gz.parta*" > /dev/null; then
+		cat ./${dic}/TPCH-10SF/10sf_${file}_bitmap/10sf_${file}_bitmap.tar.gz.parta* | tar -xzf -
+		echo "uncompress bitmap ${file} successfully"
 	else
-		if [ -e ./Bitmap-dataset/TPCH-10SF/10sf_${file}_bitmap.tar.gz ]; then
-			tar -xf ./Bitmap-dataset/TPCH-10SF/10sf_${file}_bitmap.tar.gz
-		else
-			cat ./Bitmap-dataset/TPCH-10SF/10sf_${file}_bitmap/10sf_${file}_bitmap.tar.gz.parta* | tar -xzf -	
-		fi
-		echo "uncompress bitmap $file successfully"
+		echo "Error: archive for bitmap ${file} not found under ./${dic}/TPCH-10SF" >&2
+		exit 1
 	fi
 done
-
